@@ -1,0 +1,582 @@
+1) package.json
+{
+  "name": "eng-learn-app",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "eslint . --ext .ts,.tsx,.js",
+    "format": "prettier --write ."
+  },
+  "dependencies": {
+    "axios": "^1.4.0",
+    "mammoth": "^1.4.19",
+    "pdfjs-dist": "^3.11.174",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "tesseract.js": "^4.0.2",
+    "xlsx": "^0.18.5",
+    "firebase": "^9.23.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.2.28",
+    "@types/react-dom": "^18.2.11",
+    "tailwindcss": "^3.5.0",
+    "postcss": "^8.4.21",
+    "autoprefixer": "^10.4.14",
+    "typescript": "^5.2.2",
+    "vite": "^5.1.0"
+  }
+}
+2) vite.config.ts
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173
+  }
+})
+3) tsconfig.json
+{
+  "compilerOptions": {
+    "target": "ES2021",
+    "useDefineForClassFields": true,
+    "lib": ["DOM", "DOM.Iterable", "ES2021"],
+    "allowJs": false,
+    "skipLibCheck": true,
+    "esModuleInterop": false,
+    "allowSyntheticDefaultImports": true,
+    "strict": false,
+    "forceConsistentCasingInFileNames": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "noEmit": true
+  },
+  "include": ["src"],
+  "references": [{ "path": "./tsconfig.node.json" }]
+}
+4) Tailwind / PostCSS 設定
+module.exports = {
+  content: ['./index.html', './src/**/*.{ts,tsx,js,jsx}'],
+  theme: { extend: {} },
+  plugins: []
+}
+module.exports = {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {}
+  }
+}
+5) public/index.html
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>英語學習 App</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <!-- Vite 會注入腳本 -->
+  </body>
+</html>
+6) src/main.tsx
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import App from './App'
+import './styles.css'
+
+createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+)
+7) src/styles.css
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* 小幅自訂 */
+body { @apply bg-slate-50 text-slate-800; }
+.card { @apply bg-white rounded-2xl shadow p-4 border border-slate-200; }
+.btn { @apply px-3 py-2 rounded-lg border border-slate-200 bg-white hover:shadow; }
+.btn-primary { @apply bg-slate-900 text-white; }
+.chip { @apply inline-flex items-center gap-2 px-2 py-1 rounded-full text-xs bg-slate-100; }
+8) src/App.tsx （完整核心程式 — React + TypeScript）
+import React, { useEffect, useRef, useState } from 'react';
+import * as Tesseract from 'tesseract.js';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf';
+import mammoth from 'mammoth';
+import * as XLSX from 'xlsx';
+import axios from 'axios';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithPopup, GoogleAuthProvider, signOut, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, collection, query, onSnapshot } from 'firebase/firestore';
+
+type VocabItem = {
+  id: string;
+  en?: string;
+  zh?: string;
+  kk?: string;
+  hidden?: boolean;
+  star?: boolean;
+  groups?: string[];
+  createdAt?: number;
+};
+
+const FIREBASE_CONFIG = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID
+};
+const DEEPL_KEY = import.meta.env.VITE_DEEPL_API_KEY || '';
+const GOOGLE_TRANSLATE_KEY = import.meta.env.VITE_GOOGLE_API_KEY || '';
+
+initializeApp(FIREBASE_CONFIG);
+const auth = getAuth();
+const db = getFirestore();
+
+function stripNumbering(s = '') {
+  return s.replace(/^\s*\d+\s*[\).\-：:、]*\s*/, '').trim();
+}
+
+async function translateText(text: string, target: 'EN' | 'ZH') {
+  if (!text) return '';
+  // DeepL 優先
+  try {
+    if (DEEPL_KEY) {
+      const resp = await axios.post('https://api-free.deepl.com/v2/translate', new URLSearchParams({
+        auth_key: DEEPL_KEY,
+        text,
+        target_lang: target === 'EN' ? 'EN' : 'ZH'
+      }));
+      return resp.data?.translations?.[0]?.text || '';
+    }
+  } catch (e) {
+    console.warn('DeepL error', e);
+  }
+  // Google Translate 備援
+  try {
+    if (GOOGLE_TRANSLATE_KEY) {
+      const url = `https://translation.googleapis.com/language/translate/v2?key=${GOOGLE_TRANSLATE_KEY}`;
+      const resp = await axios.post(url, { q: text, target: target === 'EN' ? 'en' : 'zh-TW' });
+      return resp.data?.data?.translations?.[0]?.translatedText || '';
+    }
+  } catch (e) {
+    console.warn('Google Translate error', e);
+  }
+  return '';
+}
+
+async function fetchPhonetics(word: string) {
+  try {
+    const resp = await axios.get(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`);
+    return resp.data?.[0]?.phonetics?.[0]?.text || '';
+  } catch {
+    return '';
+  }
+}
+
+export default function App() {
+  const [user, setUser] = useState<any | null>(null);
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, u => setUser(u));
+    return () => unsub();
+  }, []);
+
+  const [vocab, setVocab] = useState<VocabItem[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('vocab_v2') || '[]');
+    } catch {
+      return [];
+    }
+  });
+  useEffect(() => {
+    localStorage.setItem('vocab_v2', JSON.stringify(vocab));
+  }, [vocab]);
+
+  const genId = () => Math.random().toString(36).slice(2, 9);
+
+  // 雲端同步（登入後）
+  useEffect(() => {
+    if (!user) return;
+    const q = query(collection(db, 'users', user.uid, 'vocab'));
+    const unsub = onSnapshot(q, snap => {
+      const cloud: VocabItem[] = [];
+      snap.forEach(d => cloud.push(d.data() as VocabItem));
+      if (cloud.length) {
+        setVocab(prev => {
+          const map = new Map(prev.map(p => [p.id, p]));
+          cloud.forEach(c => map.set(c.id, c));
+          return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        });
+      }
+    });
+    return () => unsub();
+  }, [user]);
+
+  async function pushToCloud(item: VocabItem) {
+    if (!user) return;
+    await setDoc(doc(db, 'users', user.uid, 'vocab', item.id), item);
+  }
+
+  async function addVocab(en?: string, zh?: string, groups: string[] = []) {
+    en = stripNumbering((en || '').trim());
+    zh = stripNumbering((zh || '').trim());
+    if (!en && !zh) return;
+    if (vocab.some(x => (en && x.en?.toLowerCase() === en.toLowerCase()) || (zh && x.zh === zh))) return;
+    const item: VocabItem = { id: genId(), en, zh, hidden: false, star: false, groups, createdAt: Date.now() };
+    if (en) item.kk = await fetchPhonetics(en.split(' ')[0]);
+    setVocab(prev => [item, ...prev]);
+    if (user) await pushToCloud(item);
+  }
+
+  // OCR / 文件處理
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [ocrText, setOcrText] = useState('');
+
+  async function ocrImageFile(file: File) {
+    const worker = await Tesseract.createWorker();
+    await worker.load();
+    await worker.loadLanguage('eng');
+    await worker.initialize('eng');
+    const { data } = await worker.recognize(file);
+    await worker.terminate();
+    return data.text || '';
+  }
+
+  async function readPdfText(file: File) {
+    const ab = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: ab }).promise;
+    let out = '';
+    const pages = Math.min(pdf.numPages, 5);
+    for (let p = 1; p <= pages; p++) {
+      const page = await pdf.getPage(p);
+      const viewport = page.getViewport({ scale: 2 });
+      const canvas = document.createElement('canvas');
+      canvas.width = viewport.width; canvas.height = viewport.height;
+      const ctx = canvas.getContext('2d')!;
+      await page.render({ canvasContext: ctx, viewport }).promise;
+      const blob = await new Promise<Blob | null>(r => canvas.toBlob(r, 'image/png'));
+      if (blob) out += '\n' + await ocrImageFile(new File([blob], `page-${p}.png`));
+    }
+    return out;
+  }
+
+  async function readDocxText(file: File) {
+    const ab = await file.arrayBuffer();
+    const result = await mammoth.extractRawText({ arrayBuffer: ab });
+    return result.value || '';
+  }
+
+  async function readXlsxText(file: File) {
+    const data = new Uint8Array(await file.arrayBuffer());
+    const wb = XLSX.read(data, { type: 'array' });
+    let out = '';
+    wb.SheetNames.forEach(name => {
+      out += '\n' + XLSX.utils.sheet_to_csv(wb.Sheets[name]);
+    });
+    return out;
+  }
+
+  function extractWords(text: string) {
+    const en = Array.from(new Set((text.match(/[A-Za-z][A-Za-z\-']{1,}/g) || []).map(w => w.toLowerCase())));
+    const zh = Array.from(new Set((text.match(/[\u4e00-\u9fff]{1,}/g) || [])));
+    return { en, zh };
+  }
+
+  async function handleFiles(files: FileList | null) {
+    if (!files) return;
+    let combined = '';
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const ext = (f.name.split('.').pop() || '').toLowerCase();
+      if (['png', 'jpg', 'jpeg'].includes(ext)) {
+        combined += '\n' + await ocrImageFile(f);
+      } else if (ext === 'pdf') {
+        combined += '\n' + await readPdfText(f);
+      } else if (ext === 'docx') {
+        combined += '\n' + await readDocxText(f);
+      } else if (ext === 'xlsx') {
+        combined += '\n' + await readXlsxText(f);
+      }
+    }
+    setOcrText(combined);
+    const { en, zh } = extractWords(combined);
+    // 自動翻譯並加入單字庫（示範：最多 500 個）
+    for (const w of en.slice(0, 500)) {
+      const trg = await translateText(w, 'ZH');
+      await addVocab(w, trg || '', []);
+    }
+    for (const z of zh.slice(0, 500)) {
+      const trg = await translateText(z, 'EN');
+      await addVocab(trg || '', z, []);
+    }
+  }
+
+  // 單字操作
+  function toggleHide(id: string) {
+    setVocab(prev => prev.map(v => v.id === id ? { ...v, hidden: !v.hidden } : v));
+  }
+  function toggleStar(id: string) {
+    setVocab(prev => prev.map(v => v.id === id ? { ...v, star: !v.star } : v));
+  }
+  function cleanupNumbers() {
+    setVocab(prev => prev.map(v => ({ ...v, en: stripNumbering(v.en || ''), zh: stripNumbering(v.zh || '') })));
+  }
+
+  // TTS
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  useEffect(() => {
+    const load = () => setVoices(window.speechSynthesis.getVoices() || []);
+    window.speechSynthesis.onvoiceschanged = load;
+    load();
+  }, []);
+  function speak(text: string) {
+    const u = new SpeechSynthesisUtterance(text);
+    const v = voices.find(x => x.lang.startsWith('en')) || voices[0];
+    if (v) u.voice = v;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(u);
+  }
+
+  // Auth handlers
+  async function loginWithGoogle() {
+    const provider = new GoogleAuthProvider();
+    await signInWithPopup(auth, provider);
+  }
+  async function logout() {
+    await signOut(auth);
+  }
+
+  // UI state
+  const [query, setQuery] = useState('');
+  const [groups, setGroups] = useState<string[]>(['General']);
+  const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
+
+  const visibleVocab = vocab.filter(v => !v.hidden && (!selectedGroup || (v.groups || []).includes(selectedGroup))).filter(v => {
+    if (!query) return true;
+    return (v.en || '').toLowerCase().includes(query.toLowerCase()) || (v.zh || '').includes(query);
+  });
+
+  return (
+    <div className="max-w-6xl mx-auto p-4">
+      <header className="flex items-center justify-between mb-4">
+        <h1 className="text-2xl font-bold">英語學習 App</h1>
+        <div className="flex items-center gap-2">
+          {user ? (
+            <>
+              <img src={user.photoURL} alt="avatar" className="w-8 h-8 rounded-full" />
+              <span>{user.displayName}</span>
+              <button className="btn" onClick={logout}>登出</button>
+            </>
+          ) : (
+            <button className="btn" onClick={loginWithGoogle}>Google 登入</button>
+          )}
+        </div>
+      </header>
+
+      <main className="grid md:grid-cols-3 gap-4">
+        <section className="md:col-span-2 space-y-4">
+          <div className="card">
+            <div className="flex gap-2">
+              <input className="flex-1 border rounded p-2" placeholder="搜尋單字或翻譯" value={query} onChange={e => setQuery(e.target.value)} />
+              <button className="btn" onClick={() => { const a = JSON.stringify(vocab); navigator.clipboard.writeText(a); alert('已複製單字資料 JSON'); }}>匯出 JSON</button>
+              <button className="btn" onClick={cleanupNumbers}>移除數字代號</button>
+            </div>
+
+            <div className="mt-3 grid md:grid-cols-2 gap-3">
+              <div>
+                <h3 className="font-semibold">單字庫</h3>
+                <div className="mt-2 max-h-96 overflow-auto space-y-2">
+                  {visibleVocab.map(v => (
+                    <div key={v.id} className="p-2 border rounded flex items-center justify-between">
+                      <div>
+                        <div className="font-bold">{v.en || <span className="text-slate-400">（無）</span>}</div>
+                        <div className="text-sm text-slate-600">{v.zh}</div>
+                        <div className="text-xs text-slate-500">{v.kk}</div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button className="btn" onClick={() => speak(v.en || v.zh || '')}>🔊</button>
+                        <button className="btn" onClick={() => toggleStar(v.id)}>{v.star ? '★' : '☆'}</button>
+                        <button className="btn" onClick={() => toggleHide(v.id)}>隱藏</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <h3 className="font-semibold">OCR / 檔案擷取</h3>
+                <div className="mt-2">
+                  <input ref={fileInputRef} type="file" multiple onChange={(e) => handleFiles(e.target.files)} />
+                  <div className="mt-2 p-2 bg-slate-50 border rounded max-h-48 overflow-auto whitespace-pre-wrap">{ocrText || '上傳圖片或文件，系統會自動擷取並翻譯加入單字庫（示範：前 500 個詞）'}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="card">
+            <h3 className="font-semibold">新增單字 / 翻譯</h3>
+            <AddTranslator onAdd={addVocab} />
+          </div>
+
+          <div className="card">
+            <h3 className="font-semibold">簡易口說練習</h3>
+            <SpeechPractice onScore={(s) => { /* 你可以把 score 寫入 UI */ }} />
+          </div>
+        </section>
+
+        <aside className="space-y-3">
+          <div className="card">
+            <h3 className="font-semibold">群組管理</h3>
+            <div className="mt-2">
+              <input placeholder="新增群組" className="border p-2 w-full" onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  const v = (e.target as HTMLInputElement).value.trim();
+                  if (v) setGroups(prev => Array.from(new Set([...prev, v])));
+                  (e.target as HTMLInputElement).value = '';
+                }
+              }} />
+              <div className="mt-2 flex flex-wrap gap-2">
+                {groups.map(g => <button key={g} className={`chip ${selectedGroup === g ? 'bg-slate-800 text-white' : ''}`} onClick={() => setSelectedGroup(selectedGroup === g ? null : g)}>{g}</button>)}
+              </div>
+            </div>
+          </div>
+
+          <div className="card">
+            <h3 className="font-semibold">快速操作</h3>
+            <div className="mt-2 flex flex-col gap-2">
+              <button className="btn" onClick={() => { setVocab([]); localStorage.removeItem('vocab_v2'); }}>清空本地</button>
+              <button className="btn" onClick={() => alert('登入後即可自動同步到雲端（Firebase）')}>同步到雲端（需登入）</button>
+            </div>
+          </div>
+        </aside>
+      </main>
+
+      <footer className="text-center text-slate-400 mt-6">提示：在 .env 中填入 Firebase、DeepL/Google Translate API key 以啟用完整功能。</footer>
+    </div>
+  );
+}
+
+// 子元件
+function AddTranslator({ onAdd }: { onAdd: (en?: string, zh?: string) => void }) {
+  const [a, setA] = useState('');
+  const [b, setB] = useState('');
+  const [dir, setDir] = useState<'en-zh' | 'zh-en'>('en-zh');
+
+  async function handle() {
+    const text = dir === 'en-zh' ? a : b;
+    const target = dir === 'en-zh' ? 'ZH' : 'EN';
+    // 呼叫全域 translateText（在同檔定義），TypeScript 若要更嚴格可抽到外層
+    // @ts-ignore
+    const translated = await translateText(text, target);
+    if (dir === 'en-zh') onAdd(a, translated);
+    else onAdd(translated, b);
+    setA(''); setB('');
+  }
+
+  return (
+    <div className="mt-2 space-y-2">
+      <div className="flex gap-2">
+        <input value={a} onChange={e => setA(e.target.value)} className="flex-1 border p-2 rounded" placeholder="英文" />
+        <input value={b} onChange={e => setB(e.target.value)} className="flex-1 border p-2 rounded" placeholder="中文" />
+      </div>
+      <div className="flex gap-2">
+        <select value={dir} onChange={e => setDir(e.target.value as any)} className="border p-2 rounded">
+          <option value="en-zh">英 → 中（自動加入）</option>
+          <option value="zh-en">中 → 英（自動加入）</option>
+        </select>
+        <button className="btn" onClick={handle}>翻譯並加入單字庫</button>
+      </div>
+    </div>
+  );
+}
+
+function SpeechPractice({ onScore }: { onScore: (text: string) => void }) {
+  const [recording, setRecording] = useState(false);
+  const [output, setOutput] = useState('');
+  const recRef = useRef<any>(null);
+
+  useEffect(() => {
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) return;
+    const r = new SR();
+    r.lang = 'en-US';
+    r.interimResults = true;
+    r.continuous = true;
+    r.onresult = (e: any) => {
+      const t = Array.from(e.results).map((r: any) => r[0].transcript).join(' ');
+      setOutput(t);
+      onScore(t);
+    };
+    recRef.current = r;
+  }, [onScore]);
+
+  function start() { recRef.current?.start(); setRecording(true); }
+  function stop() { recRef.current?.stop(); setRecording(false); }
+
+  return (
+    <div>
+      <div className="flex gap-2">
+        <button className="btn" onClick={start} disabled={recording}>開始</button>
+        <button className="btn" onClick={stop} disabled={!recording}>停止</button>
+      </div>
+      <div className="mt-2 p-2 bg-white border rounded min-h-[48px]">{output}</div>
+    </div>
+  );
+}
+9) .env.example
+VITE_FIREBASE_API_KEY=your_firebase_api_key
+VITE_FIREBASE_AUTH_DOMAIN=your_project.firebaseapp.com
+VITE_FIREBASE_PROJECT_ID=your_project_id
+
+# 翻譯 API（選一個即可）
+VITE_DEEPL_API_KEY=your_deepl_key
+VITE_GOOGLE_API_KEY=your_google_translate_key
+10) vercel.json（選用）
+{
+  "version": 2,
+  "builds": [{ "src": "package.json", "use": "@vercel/static-build", "config": { "distDir": "dist" } }],
+  "routes": [{ "src": "/(.*)", "dest": "/" }]
+}
+
+11) README.md（快速部署說明）
+# 英語學習 App
+
+## 本機開發
+1. 安裝依賴：`npm install`
+2. 啟動：`npm run dev`（開啟 http://localhost:5173）
+
+## 打包
+`npm run build` 會輸出 `dist/`
+
+## 部署
+建議使用 Vercel / Netlify / GitHub Pages：
+- Vercel: 直接連 GitHub repo → New Project → Deploy
+- Netlify: Import from Git → Deploy
+- GitHub Pages: 若只要 single-file，放到 `docs/` 並在 Settings → Pages 選 docs/
+
+## 環境變數
+填 `.env` 或在 Vercel/Netlify 設定：
+- VITE_FIREBASE_API_KEY
+- VITE_FIREBASE_AUTH_DOMAIN
+- VITE_FIREBASE_PROJECT_ID
+- VITE_DEEPL_API_KEY（可選）
+- VITE_GOOGLE_API_KEY（可選）
+12) 如何上線（快速指引）
+
+在 GitHub 建 eng-learn-app repo，把所有檔案 push 上去。
+
+Vercel：登入 → New Project → Import from GitHub → Deploy。成功後 Vercel 會給你網址，例如：https://eng-learn-app-yourname.vercel.app。
+
+Netlify：登入 → New site → Import from Git → Deploy。會得到 https://<project>-<id>.netlify.app。
+
+GitHub Pages：若你只要 single-file，放到 docs/ 並在 Settings → Pages 設定，網址 https://<your-github-username>.github.io/eng-learn-app/。
